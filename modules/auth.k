@@ -19,12 +19,18 @@ func shellQuote(s) {
     emit out
 }
 
-func authSession(user, mode, sessionExec, desktopName) {
+func authSession(user, password, mode, sessionExec, desktopName) {
+    let env = ""
+    if len(password) > 0 {
+        exec("umask 077; mkdir -p /run/axon; printf '%s' " + shellQuote(password) + " > /run/axon/password")
+        env = "AXON_PASSWORD=" + shellQuote(password) + " "
+    }
+    let base = "exec /usr/bin/env " + env + "/usr/bin/python3 -I /usr/local/libexec/axon-pam " + shellQuote(user) + " " + shellQuote(mode)
     if len(sessionExec) > 0 {
         if len(desktopName) > 0 {
-            emit toInt(shellRun("exec /usr/bin/python3 -I /usr/local/libexec/axon-pam " + shellQuote(user) + " " + shellQuote(mode) + " " + shellQuote(sessionExec) + " " + shellQuote(desktopName)))
+            emit toInt(shellRun(base + " " + shellQuote(sessionExec) + " " + shellQuote(desktopName) + " 2>/tmp/axon-auth.err"))
         }
-        emit toInt(shellRun("exec /usr/bin/python3 -I /usr/local/libexec/axon-pam " + shellQuote(user) + " " + shellQuote(mode) + " " + shellQuote(sessionExec)))
+        emit toInt(shellRun(base + " " + shellQuote(sessionExec) + " 2>/tmp/axon-auth.err"))
     }
-    emit toInt(shellRun("exec /usr/bin/python3 -I /usr/local/libexec/axon-pam " + shellQuote(user) + " " + shellQuote(mode)))
+    emit toInt(shellRun(base + " 2>/tmp/axon-auth.err"))
 }

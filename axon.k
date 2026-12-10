@@ -13,6 +13,7 @@
 // Ctrl-C quits. Empty usernames are ignored.
 
 import "k:ansi"
+import "k:termios"
 import "modules/auth.k"
 import "modules/ui.k"
 import "modules/anim.k"
@@ -30,12 +31,12 @@ func _rawMode() {
     // Save termios through Python: some stty builds cannot read their own token.
     if shellRun("/usr/bin/python3 -I /usr/local/libexec/axon-pam --tty-save") != "0" { emit 0 }
     _savedTty = "saved"
-    if shellRun("stty -icanon -echo -isig -ixon min 1 time 0") != "0" { emit 0 }
+    if shellRun("/usr/bin/python3 -I /usr/local/libexec/axon-pam --tty-raw") != "0" { emit 0 }
     emit 1
 }
 
 func _pollingMode() {
-    shellRun("stty -icanon -echo -isig -ixon min 0 time 0")
+    shellRun("/usr/bin/python3 -I /usr/local/libexec/axon-pam --tty-raw")
 }
 
 func _restoreMode() {
@@ -45,7 +46,10 @@ func _restoreMode() {
 }
 
 func _winsize() {
-    // "stty size" prints "rows cols"; axon wants "cols,rows".
+    // TIOCGWINSZ via k:termios. stty can report the console default 80x25
+    // on a larger framebuffer, which left boot text outside the backdrop.
+    let ws = termWinsize(0)
+    if len(ws) > 0 { emit ws }
     let s = _trimTail(exec("stty size"))
     let i = 0
     while i < len(s) && s[i] != " " { i = i + 1 }
@@ -75,7 +79,24 @@ func _sessMode(i) {
 // ly defaults to the first non-tty session when one exists; index 0 is the
 // built-in tty login shell.
 func _defaultSess() {
-    if _sessCount() > 1 { emit 1 }
+    // Prefer the KryptOS session: plain upstream Hyprland does not carry the
+    // KryptOS session environment, so it can loop back to the greeter.
+    let i = 0
+    while i < _sessCount() {
+        if _sessName(i) == "KryptOS Hyprland" { emit i }
+        i = i + 1
+    }
+    i = 0
+    while i < _sessCount() {
+        if len(sessionExec(g_sess, i)) > 0 { emit i }
+        i = i + 1
+    }
+    emit 0
+}
+
+func _log(msg) {
+    let q = replace(replace(msg, "'", "'\\''"), "\n", " ")
+    exec("printf '%s %s\n' \"$(date +%H:%M:%S)\" '" + q + "' >> /var/log/axon.log")
     emit 0
 }
 
@@ -155,7 +176,10 @@ func _loadSession() {
     let n = _sessCount()
     let i = 0
     while i < n {
-        if _sessName(i) == saved { g_sessIdx = i; emit 1 }
+        if _sessName(i) == saved && len(sessionExec(g_sess, i)) > 0 {
+            g_sessIdx = i
+            emit 1
+        }
         i = i + 1
     }
     emit 0
@@ -232,13 +256,26 @@ let g_escNum = 0
 
 func _colsOf(s) {
     let n = len(s)
-    let out = ""
+    let out = sbNew()
     let i = 0
     while i < n && s[i] != "," {
-        out = out + s[i]
+        out = sbAppend(out, s[i])
         i = i + 1
     }
-    emit toInt(out)
+    emit toInt(sbToString(out))
+}
+
+func _rowsOf(s) {
+    let n = len(s)
+    let out = sbNew()
+    let i = 0
+    while i < n && s[i] != "," { i = i + 1 }
+    i = i + 1
+    while i < n {
+        out = sbAppend(out, s[i])
+        i = i + 1
+    }
+    emit toInt(sbToString(out))
 }
 
 func _rowsOf(s) {
@@ -258,6 +295,8 @@ func _rowsOf(s) {
 // 2=ESC [ seen (CSI), 3=ESC O seen (SS3), 4=collecting CSI digits for ~.
 // Shared state passed via globals for brevity — a greeter runs once per boot.
 let g_user = ""
+let g_pass = ""
+let g_field = 0      // 0 = username, 1 = password
 let g_esc = 0       // 0=normal, 1=ESC seen, 2=ESC+[ CSI, 3=ESC+O SS3, 4=CSI digits
 let g_escAt = 0     // timestamp() when ESC seen (lone-Esc timeout)
 let g_sessIdx = 0
@@ -317,26 +356,42 @@ func _key(c) {
         emit 0
     }
     if c == 27 { g_esc = 1  g_escAt = toInt(timestamp())  emit 0 }
-    else if c == 9  { g_sessIdx = (g_sessIdx + 1) % _sessCount()  emit 0 }
+    else if c == 9  { g_field = 1 - g_field  emit 0 }
     else if c == 127 {
-        if len(g_user) > 0 { g_user = substring(g_user, 0, len(g_user) - 1) }
+        if g_field == 0 {
+            if len(g_user) > 0 { g_user = substring(g_user, 0, len(g_user) - 1) }
+        } else {
+            if len(g_pass) > 0 { g_pass = substring(g_pass, 0, len(g_pass) - 1) }
+        }
         emit 0
     }
-    else if c == 13 || c == 10 { emit 1 }
+    else if c == 13 || c == 10 {
+        // Enter is position-independent: fill username, then password, then
+        // submit. This avoids losing the login when focus is on the wrong field.
+        if len(g_user) == 0 { g_field = 0  emit 0 }
+        if len(g_pass) == 0 { g_field = 1  emit 0 }
+        emit 1
+    }
     else if c == 3  { emit 2 }                                        // Ctrl-C
-    else if c >= 32 && c <= 126 { g_user = g_user + fromCharCode(c); emit 0 }
+    else if c >= 32 && c <= 126 {
+        // Never let the first typed character land in the password field.
+        if len(g_user) == 0 { g_field = 0 }
+        if g_field == 0 { g_user = g_user + fromCharCode(c) }
+        else { g_pass = g_pass + fromCharCode(c) }
+        emit 0
+    }
     emit 0
 }
 
 func _loginScreen(cols, rows, message) {
     let frame = 0
+    let redraw = 1
     let done = -1
     while done < 1 {
-        // Full-screen backdrop only on a slow cadence — it's ~30 KB of ANSI
-        // per repaint; redrawing it every iteration is what makes input feel
-        // delayed on a pty. The box redraw below is ~600 B and every key
-        // lands in one iteration regardless.
-        if frame % 12 == 0 { print(_backdropFrame(cols, rows, frame)) }
+        // Backdrop animation is disabled while the greeter's input path is
+        // being stabilized: a single clear + the small login box keeps the
+        // console output buffer drained so keystrokes are never blocked.
+        if frame == 0 { print(ansiClear()) }
         frame = frame + 1
         // Lone-Esc timeout: an unterminated ESC sequence is a lone Escape —
         // reset the parser; cancel any pending power confirmation.
@@ -351,7 +406,10 @@ func _loginScreen(cols, rows, message) {
         else if g_power == 2 { statusMsg = bold("Power off now? Enter = yes, Esc = cancel") }
         else if g_power == 3 { statusMsg = bold("Suspend now? Enter = yes, Esc = cancel") }
         else if len(g_flash) > 0 { statusMsg = g_flash  g_flash = "" }
-        drawLogin(cols, rows, g_user, _sessName(g_sessIdx), statusMsg)
+        if redraw == 1 {
+            drawLogin(cols, rows, g_user, g_pass, _sessName(g_sessIdx), statusMsg, g_field)
+            redraw = 0
+        }
         // Drain ALL pending input bytes, not just one — an 8-15 fps frame
         // cap would otherwise swallow keystrokes one at a time.
         let any = 0
@@ -369,6 +427,7 @@ func _loginScreen(cols, rows, message) {
             chunk = fdRead(0, 16)
             n = len(chunk)
         }
+        if any == 1 { redraw = 1 }
         if any == 0 { sleepUs(0, 16000) }
     }
     emit done
@@ -383,6 +442,7 @@ just run {
     _readConfig()
     hideCursor()
     clearScrollback()
+    print(ansiClear())
     let saved = _rawMode()
     if saved == 0 {
         showCursor()
@@ -393,12 +453,16 @@ just run {
     let ws = _winsize()
     let cols = _colsOf(ws)
     let rows = _rowsOf(ws)
+    _log("start winsize=" + ws + " cols=" + (cols + "") + " rows=" + (rows + "") + " stty=[" + _trimTail(exec("stty size")) + "]")
+    _log("sessions=" + (_sessCount() + "") + " default=" + (_sessName(_defaultSess())))
 
     // Display-manager loop: keep offering login forever — a DM never exits
     // just because one session ended. Returns here after every logout.
-    let message = "TAB/arrows select session · Enter logs in · F6 console"
+    let message = "Enter: next / log in · Tab: field · arrows: session · F6 console"
     while 1 == 1 {
         g_user = ""
+        g_pass = ""
+        g_field = 0
         g_esc = 0
         g_sessIdx = _defaultSess()
         _loadSession()
@@ -410,7 +474,7 @@ just run {
             _restoreMode()
             showCursor()
             print("axon: autologin as " + autoUser)
-            let arc = authSession(autoUser, "autologin", sessionExec(g_sess, g_sessIdx), sessionDesktop(g_sess, g_sessIdx))
+            let arc = authSession(autoUser, "", "autologin", sessionExec(g_sess, g_sessIdx), sessionDesktop(g_sess, g_sessIdx))
             _saveSession()
             _pollingMode()   // re-arm polling for the next iteration
             if arc == 0 {
@@ -452,13 +516,25 @@ just run {
 
         print(ansiClear())
         print("Sign in to " + _sessName(g_sessIdx))
-        let rc = authSession(g_user, _sessMode(g_sessIdx), sessionExec(g_sess, g_sessIdx), sessionDesktop(g_sess, g_sessIdx))
+        _log("auth user=" + g_user + " passlen=" + (len(g_pass) + "") + " session=" + _sessName(g_sessIdx) + " exec=" + sessionExec(g_sess, g_sessIdx))
+        if len(g_pass) == 0 {
+            message = "Password required"
+            g_field = 1
+            _pollingMode()
+            continue
+        }
+        let rc = authSession(g_user, g_pass, _sessMode(g_sessIdx), sessionExec(g_sess, g_sessIdx), sessionDesktop(g_sess, g_sessIdx))
+        _log("auth rc=" + (rc + ""))
         _saveSession()
         _restoreMode()
         if rc == 0 {
             message = "Session ended · Enter logs in"
         } else {
-            message = "Sign-in failed · Enter to retry"
+            let errline = _trimTail(exec("tail -1 /tmp/axon-auth.err 2>/dev/null"))
+            if len(errline) > 70 { errline = substring(errline, 0, 70) }
+            if len(errline) > 0 { message = "Sign-in failed: " + errline }
+            else { message = "Sign-in failed · Enter to retry" }
+            g_field = 1
         }
         _pollingMode()
     }

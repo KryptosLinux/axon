@@ -31,9 +31,11 @@ func _grad(i) {
 // exceeds ~1.7M, and all modulo() results are non-negative.
 func _uniHash(c, r, f) {
     let x = c * 131 + r * 17 + (f % 97) * 7
-    x = bitXor(x, bitShr(x, 13))
+    // Inputs are positive and bounded; division avoids an unresolved
+    // bitShr() call on the pinned Linux aarch64 backend.
+    x = bitXor(x, (x / 8192))
     x = x * 97
-    x = bitXor(x, bitShr(x, 16))
+    x = bitXor(x, (x / 65536))
     emit x
 }
 

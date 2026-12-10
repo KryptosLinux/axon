@@ -128,14 +128,16 @@ def test_manual_login():
         out = read_for(fd, 8, stop_when=lambda o: b"TAB/arrows" in o)
         os.write(fd, USER.encode() + b"\r")
         prompted = read_for(fd, 8, stop_when=lambda o: b"Password:" in o)
-        assert b"Password:" in prompted, "manual login did not reach PAM"
+        assert b"Password:" in prompted, "manual login did not reach PAM: " + repr(prompted[-2000:])
         os.write(fd, b"AxonTestpass-893\r")
         returned = read_for(fd, 8, stop_when=lambda o: b"Session ended" in o)
         assert b"Session ended" in returned, returned[-1000:]
         assert b"AxonTestpass-893" not in returned, "password was echoed"
         assert b"stty:" not in out + prompted + returned, "tty restore failed"
     finally:
-        assert finish(pid, fd, kill=False) == 0
+        exit_status = finish(pid, fd, kill=False)
+        if sys.exc_info()[0] is None:
+            assert exit_status == 0, exit_status
     print("manual login OK: PAM prompt, session launch, logout, greeter exit")
 
 

@@ -90,3 +90,30 @@ real authentication and greeter tests in a temporary chroot:
 This checks password rejection/acceptance, the session UID, tty restoration,
 one-time autologin, desktop environment variables, and the power confirmation
 dialog. It does not exercise a real compositor, GPU, suspend, or system boot.
+
+## Ayo package for KryptOS aarch64
+
+Build Axon with the native Linux aarch64 seed and ELF backend, then package
+that binary on any host with Python 3:
+
+    python3 scripts/package-kpkg.py /path/to/aarch64/axon
+
+Output is `dist/ayo-aarch64/axon-1.0.1.kpkg`, its checksum, a local Ayo
+index, and an `axon` recipe. The archive uses Ayo's gzip-compressed staged
+filesystem format. It contains a static aarch64 executable, the Python PAM
+adapter, both PAM policies, and documentation. Python 3 with ctypes,
+Linux-PAM/libpam_misc, coreutils, and a POSIX shell must be present in the
+KryptOS base image.
+
+Copy the entire `dist/ayo-aarch64` directory onto KryptOS, then run:
+
+    sudo bash /path/to/ayo-aarch64/install-with-ayo.sh
+
+Ayo currently installs by package name and repository index, rather than
+`ayo install ./file.kpkg`. The local installer uses Ayo's normal checksum
+and transaction path, retaining the installed-package database and rollback
+history. Its local index is temporary; the configured signed remote index
+is preserved. The local package is not release-signed or published.
+Existing Axon configuration and the selected boot display manager are
+preserved. For signed repository distribution, publish the package with
+the included index row and recipe through the KryptOS release workflow.

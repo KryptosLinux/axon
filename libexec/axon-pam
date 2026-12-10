@@ -21,6 +21,21 @@ class Conversation(C.Structure):
     _fields_ = [("conv", C.c_void_p), ("appdata", C.c_void_p)]
 
 
+class PamMessage(C.Structure):
+    _fields_ = [("msg_style", C.c_int), ("msg", C.c_char_p)]
+
+
+class PamResponse(C.Structure):
+    _fields_ = [("resp", C.c_char_p), ("resp_retcode", C.c_int)]
+
+
+PAM_PROMPT_ECHO_OFF, PAM_PROMPT_ECHO_ON = 1, 2
+PAM_ERROR_MSG, PAM_TEXT_INFO = 3, 4
+CONV_FUNC = C.CFUNCTYPE(C.c_int, C.c_int,
+                        C.POINTER(C.POINTER(PamMessage)),
+                        C.POINTER(C.POINTER(PamResponse)), C.c_void_p)
+
+
 class PamError(Exception):
     def __init__(self, stage, status):
         super().__init__(f"{stage} failed (PAM status {status})")
@@ -41,7 +56,49 @@ def run_session(username, mode, tty, session_command=None, desktop_name=None, se
     ptr, integer, string = C.c_void_p, C.c_int, C.c_char_p
     free = bind(libc, "free", None, ptr)
     handle = ptr()
-    conv = Conversation(C.cast(misc.misc_conv, ptr), None)
+    password = os.environ.pop("AXON_PASSWORD", None)
+    if password is None:
+        try:
+            with open("/run/axon/password", "r") as _pf:
+                password = _pf.read()
+            os.unlink("/run/axon/password")
+        except OSError:
+            password = None
+    try:
+        with open("/var/log/axon.log", "a") as _log:
+            _log.write(f"axon-pam: password-env={'yes' if password is not None else 'no'}\n")
+    except OSError:
+        pass
+    conv_fn = None
+    if password is not None:
+        libc.strdup.argtypes = [string]
+        libc.strdup.restype = ptr
+        libc.calloc.argtypes = [C.c_size_t, C.c_size_t]
+        libc.calloc.restype = ptr
+        libc.free.argtypes = [ptr]
+
+        def _conversation(num_msg, msg, resp, appdata):
+            arr = libc.calloc(num_msg, C.sizeof(PamResponse))
+            if not arr:
+                return 1  # PAM_CONV_ERR
+            responses = C.cast(arr, C.POINTER(PamResponse))
+            for i in range(num_msg):
+                style = msg[i].contents.msg_style
+                if style == PAM_PROMPT_ECHO_OFF:
+                    text = password
+                elif style == PAM_PROMPT_ECHO_ON:
+                    text = username
+                else:
+                    text = ""
+                responses[i].resp = C.cast(libc.strdup(os.fsencode(text)), C.c_char_p)
+                responses[i].resp_retcode = 0
+            resp[0] = responses
+            return 0
+
+        conv_fn = CONV_FUNC(_conversation)
+        conv = Conversation(C.cast(conv_fn, ptr), None)
+    else:
+        conv = Conversation(C.cast(misc.misc_conv, ptr), None)
 
     def check(stage, status):
         if status:
@@ -169,6 +226,19 @@ def tty_state(action):
     """Preserve opaque termios flags without stty's platform token parser."""
     import json
     import stat
+    if action == "--tty-raw":
+        if os.getuid() != 0 or os.geteuid() != 0:
+            raise ValueError("terminal raw mode requires root")
+        attrs = termios.tcgetattr(0)
+        attrs[0] &= ~(termios.BRKINT | termios.INLCR | termios.IGNCR |
+                      termios.ICRNL | termios.IXON)
+        attrs[3] &= ~(termios.ICANON | termios.ECHO | termios.ECHOE |
+                      termios.ECHOK | termios.ECHONL | termios.ISIG |
+                      termios.IEXTEN)
+        attrs[6][termios.VMIN] = 0
+        attrs[6][termios.VTIME] = 0
+        termios.tcsetattr(0, termios.TCSAFLUSH, attrs)
+        return
     if os.getuid() != 0 or os.geteuid() != 0:
         raise ValueError("terminal state requires root")
     directory = "/run/axon"
@@ -196,7 +266,7 @@ def tty_state(action):
 
 
 def main():
-    if len(sys.argv) == 2 and sys.argv[1] in ("--tty-save", "--tty-restore"):
+    if len(sys.argv) == 2 and sys.argv[1] in ("--tty-save", "--tty-restore", "--tty-raw"):
         tty_state(sys.argv[1])
         return
     if len(sys.argv) not in (3, 4, 5) or not sys.argv[1] or sys.argv[2] not in ("tty", "wayland", "autologin"):
@@ -220,13 +290,19 @@ def main():
     fd = 0
     tty = os.ttyname(fd)
     previous = os.tcgetpgrp(fd)
-    if previous != os.getpgrp():
-        raise ValueError("greeter is not on the foreground terminal")
     saved = termios.tcgetattr(fd)
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
     try:
         os.setpgid(0, 0)
         os.tcsetpgrp(fd, os.getpgrp())
+    except OSError as error:
+        # Some service/pty supervisors already own the foreground pgrp.
+        # Authentication and the session still work; do not abort the login.
+        try:
+            with open("/var/log/axon.log", "a") as _log:
+                _log.write(f"axon-pam: tty-pgrp best-effort: {error}\n")
+        except OSError:
+            pass
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
     # Ctrl-C can cancel a PAM prompt. While a session runs, subprocess.run
@@ -239,7 +315,10 @@ def main():
     finally:
         signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
         try:
-            os.tcsetpgrp(fd, previous)
+            try:
+                os.tcsetpgrp(fd, previous)
+            except OSError:
+                pass
             termios.tcsetattr(fd, termios.TCSAFLUSH, saved)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
@@ -251,5 +330,8 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(1)
     except (OSError, ValueError, KeyError, PamError) as error:
+        if os.environ.get("AXON_DEBUG"):
+            import traceback
+            traceback.print_exc()
         print(f"axon: {error}", file=sys.stderr)
         sys.exit(1)
